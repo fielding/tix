@@ -7,3 +7,7 @@ pub const Issue = store.Issue;
 pub const Comment = store.Comment;
 pub const Dep = store.Dep;
 pub const StoreError = store.StoreError;
+
+test {
+    _ = @import("tests.zig");
+}
