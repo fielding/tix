@@ -168,11 +168,19 @@ Built with Zig 0.15. All core functionality implemented:
 
 ```
 src/
-├── main.zig      # CLI interface (~800 lines)
-├── store.zig     # Storage layer, JSONL + SQLite (~800 lines)
+├── main.zig      # CLI interface (~850 lines)
+├── store.zig     # Storage layer, JSONL + SQLite (~780 lines)
 ├── sqlite.zig    # SQLite C bindings wrapper
 ├── ids.zig       # ULID generation + short hash
+├── tests.zig     # Test suite (99 tests)
 └── root.zig      # Library exports
+```
+
+## Testing
+
+```bash
+zig build test              # run all tests
+./scripts/coverage.sh       # API-level coverage report
 ```
 
 ## Part of sprawl
