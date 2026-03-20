@@ -504,9 +504,9 @@ pub const Store = struct {
         defer file.close();
         try file.seekFromEnd(0);
 
-        var buf: [8192]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const writer = fbs.writer();
+        var dynamic_buf: std.ArrayList(u8) = .empty;
+        defer dynamic_buf.deinit(self.allocator);
+        const writer = dynamic_buf.writer(self.allocator);
 
         try writer.writeAll("{\"type\":\"issue\",\"id\":\"");
         try writer.writeAll(id);
@@ -523,7 +523,7 @@ pub const Store = struct {
         }
         try writer.writeAll("]}\n");
 
-        _ = try file.write(fbs.getWritten());
+        _ = try file.write(dynamic_buf.items);
     }
 
     pub fn updateIssue(self: *Store, id: []const u8, title: ?[]const u8, body: ?[]const u8, status: ?[]const u8, priority: ?i32, assignee: ?[]const u8, add_tags: []const []const u8, rm_tags: []const []const u8) !void {
@@ -680,6 +680,17 @@ pub const Store = struct {
         try sqlite.bindInt64(stmt, 5, now_ms);
         _ = try sqlite.step(stmt);
 
+        // Update FTS index to include this comment's text
+        const rowid_stmt = try sqlite.prepare(self.db, "SELECT rowid, title, body FROM issues WHERE id = ?;");
+        defer sqlite.finalize(rowid_stmt);
+        try sqlite.bindText(rowid_stmt, 1, resolved_id);
+        if (try sqlite.step(rowid_stmt)) {
+            const rowid = sqlite.columnInt64(rowid_stmt, 0);
+            const issue_title = sqlite.columnText(rowid_stmt, 1);
+            const issue_body = sqlite.columnText(rowid_stmt, 2);
+            try self.updateFts(rowid, issue_title, issue_body, resolved_id);
+        }
+
         try self.appendCommentJsonl(comment_id, resolved_id, author, body, now_ms);
 
         return comment_id;
@@ -690,9 +701,9 @@ pub const Store = struct {
         defer file.close();
         try file.seekFromEnd(0);
 
-        var buf: [4096]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const writer = fbs.writer();
+        var dynamic_buf: std.ArrayList(u8) = .empty;
+        defer dynamic_buf.deinit(self.allocator);
+        const writer = dynamic_buf.writer(self.allocator);
 
         try writer.writeAll("{\"type\":\"comment\",\"id\":\"");
         try writer.writeAll(id);
@@ -704,7 +715,7 @@ pub const Store = struct {
         try writeJsonString(writer, body);
         try writer.print(",\"created_at\":{d}}}\n", .{created});
 
-        _ = try file.write(fbs.getWritten());
+        _ = try file.write(dynamic_buf.items);
     }
 
     pub fn addDep(self: *Store, src_id: []const u8, kind: []const u8, dst_id: []const u8) !void {

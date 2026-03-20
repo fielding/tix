@@ -308,7 +308,7 @@ fn cmdList(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, 
             const id = tix.sqlite.columnText(stmt, 0);
             const st = tix.sqlite.columnText(stmt, 1);
             const title_val = tix.sqlite.columnText(stmt, 2);
-            const pri: u32 = @intCast(tix.sqlite.columnInt(stmt, 3));
+            const pri = tix.sqlite.columnInt(stmt, 3);
             const asn = tix.sqlite.columnText(stmt, 4);
 
             var title_buf: [30]u8 = undefined;
@@ -523,7 +523,6 @@ fn cmdComment(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Stor
 }
 
 fn cmdDep(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, args: []const [:0]const u8) !void {
-    _ = stdout;
     if (args.len < 4) die("usage: tix dep <add|rm> <id> <blocks|relates> <target>", .{});
 
     const action = args[0];
@@ -541,7 +540,7 @@ fn cmdDep(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, a
 
     const resolved = try store.resolveId(id_input);
     defer allocator.free(resolved);
-    std.debug.print("{s}\n", .{resolved});
+    try stdout.print("{s}\n", .{resolved});
 }
 
 fn cmdReady(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, args: []const [:0]const u8) !void {
@@ -616,7 +615,7 @@ fn cmdReady(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store,
         while (try tix.sqlite.step(stmt)) {
             const id = tix.sqlite.columnText(stmt, 0);
             const title_val = tix.sqlite.columnText(stmt, 2);
-            const pri: u32 = @intCast(tix.sqlite.columnInt(stmt, 3));
+            const pri = tix.sqlite.columnInt(stmt, 3);
             const asn = tix.sqlite.columnText(stmt, 4);
 
             var title_buf: [40]u8 = undefined;
@@ -679,7 +678,7 @@ fn cmdSearch(_: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, args: 
             const id = tix.sqlite.columnText(stmt, 0);
             const st = tix.sqlite.columnText(stmt, 1);
             const title_val = tix.sqlite.columnText(stmt, 2);
-            const pri: u32 = @intCast(tix.sqlite.columnInt(stmt, 3));
+            const pri = tix.sqlite.columnInt(stmt, 3);
 
             var title_buf: [40]u8 = undefined;
             const title_display = truncate(title_val, &title_buf, 40);
