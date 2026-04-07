@@ -150,7 +150,7 @@ Store discovery: TIX_STORE env > walk up for .tix
 
 **Status: Working**
 
-Built with Zig 0.15. All core functionality implemented:
+Built with Zig 0.16-dev. All core functionality implemented:
 - [x] CRUD operations
 - [x] Status workflow (open/in_progress/closed)
 - [x] Priority management (1-5)
