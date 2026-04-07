@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     const sqlite_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     sqlite_mod.addIncludePath(b.path("vendor/sqlite"));
     sqlite_mod.addCSourceFile(.{
@@ -23,7 +24,6 @@ pub fn build(b: *std.Build) void {
         .root_module = sqlite_mod,
         .linkage = .static,
     });
-    sqlite.linkLibC();
 
     // Main library module
     const lib_mod = b.addModule("tix", .{
@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addIncludePath(b.path("vendor/sqlite"));
-    exe.linkLibrary(sqlite);
+    exe.root_module.linkLibrary(sqlite);
     b.installArtifact(exe);
 
     // Run step
@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
 
     // Test step
     const lib_tests = b.addTest(.{ .root_module = lib_mod });
-    lib_tests.linkLibrary(sqlite);
+    lib_tests.root_module.linkLibrary(sqlite);
     const run_lib_tests = b.addRunArtifact(lib_tests);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lib_tests.step);

@@ -8,6 +8,49 @@ const StoreError = store_mod.StoreError;
 
 // ─── Test Helpers ───────────────────────────────────────────────────────────
 
+var test_counter: u64 = 0;
+
+fn testTs() u64 {
+    test_counter += 1;
+    const clk = std.Io.Clock.now(.real, std.testing.io);
+    return @as(u64, @intCast(clk.toMilliseconds())) *% 1000 +% test_counter;
+}
+
+fn testMakeDir(path: []const u8) !void {
+    try std.Io.Dir.createDirAbsolute(std.testing.io, path, .default_dir);
+}
+
+fn testDeleteTree(path: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+}
+
+fn testCreateEmptyFile(path: []const u8) !void {
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
+    f.close(std.testing.io);
+}
+
+fn testWriteFile(path: []const u8, data: []const u8) !void {
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{ .truncate = true });
+    defer f.close(std.testing.io);
+    try f.writePositionalAll(std.testing.io, data, 0);
+}
+
+fn testReadFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const f = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{});
+    defer f.close(std.testing.io);
+    const len = try f.length(std.testing.io);
+    const buf = try allocator.alloc(u8, @intCast(len));
+    errdefer allocator.free(buf);
+    const n = try f.readPositionalAll(std.testing.io, buf, 0);
+    return buf[0..n];
+}
+
+fn testFileSize(path: []const u8) !u64 {
+    const f = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{});
+    defer f.close(std.testing.io);
+    return try f.length(std.testing.io);
+}
+
 const TestCtx = struct {
     store: Store,
     dir: []const u8,
@@ -16,24 +59,23 @@ const TestCtx = struct {
     fn create() !TestCtx {
         const allocator = std.testing.allocator;
 
-        const ts: u64 = @intCast(std.time.nanoTimestamp());
+        const ts: u64 = testTs();
         const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/tix-test-{d}", .{ts});
         errdefer allocator.free(tmp_dir);
 
-        try std.fs.makeDirAbsolute(tmp_dir);
+        try testMakeDir(tmp_dir);
 
         const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.jsonl" });
         defer allocator.free(jsonl_path);
-        const f = try std.fs.createFileAbsolute(jsonl_path, .{});
-        f.close();
+        try testCreateEmptyFile(jsonl_path);
 
-        const s = try Store.open(allocator, tmp_dir);
+        const s = try Store.open(allocator, std.testing.io, tmp_dir);
         return .{ .store = s, .dir = tmp_dir, .allocator = allocator };
     }
 
     fn destroy(self: *TestCtx) void {
         self.store.deinit();
-        std.fs.deleteTreeAbsolute(self.dir) catch {};
+        testDeleteTree(self.dir);
         self.allocator.free(self.dir);
     }
 };
@@ -393,7 +435,7 @@ test "updateIssue updates updated_at timestamp" {
     issue_before.deinit(ctx.allocator);
 
     // Small sleep to ensure timestamp changes
-    std.Thread.sleep(2_000_000); // 2ms
+    try (std.Io.Clock.Duration{ .raw = std.Io.Duration.fromNanoseconds(2_000_000), .clock = .real }).sleep(std.testing.io); // 2ms
 
     try ctx.store.updateIssue(id, "Changed", null, null, null, null, &.{}, &.{});
 
@@ -645,25 +687,24 @@ test "setPrefix affects new issue IDs" {
 
 test "setPrefix persists across reopen" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = testTs();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/tix-test-prefix-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer testDeleteTree(tmp_dir);
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try testMakeDir(tmp_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{});
-    f.close();
+    try testCreateEmptyFile(jsonl_path);
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         try store.setPrefix("custom");
         store.deinit();
     }
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         defer store.deinit();
         try std.testing.expectEqualStrings("custom", store.prefix);
     }
@@ -679,12 +720,8 @@ test "createIssue writes to JSONL file" {
     defer ctx.allocator.free(id);
 
     // Read the JSONL file
-    const content = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    defer content.close();
-    const stat = try content.stat();
-    const buf = try ctx.allocator.alloc(u8, stat.size);
+    const buf = try testReadFileAlloc(ctx.allocator, ctx.store.jsonl_path);
     defer ctx.allocator.free(buf);
-    _ = try content.readAll(buf);
 
     // Should contain the issue
     try std.testing.expect(std.mem.indexOf(u8, buf, "\"type\":\"issue\"") != null);
@@ -702,12 +739,8 @@ test "addComment writes to JSONL file" {
     const cid = try ctx.store.addComment(id, "tester", "my comment");
     defer ctx.allocator.free(cid);
 
-    const content = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    defer content.close();
-    const stat = try content.stat();
-    const buf = try ctx.allocator.alloc(u8, stat.size);
+    const buf = try testReadFileAlloc(ctx.allocator, ctx.store.jsonl_path);
     defer ctx.allocator.free(buf);
-    _ = try content.readAll(buf);
 
     try std.testing.expect(std.mem.indexOf(u8, buf, "\"type\":\"comment\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, buf, "my comment") != null);
@@ -724,12 +757,8 @@ test "addDep writes to JSONL file" {
 
     try ctx.store.addDep(id1, "blocks", id2);
 
-    const content = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    defer content.close();
-    const stat = try content.stat();
-    const buf = try ctx.allocator.alloc(u8, stat.size);
+    const buf = try testReadFileAlloc(ctx.allocator, ctx.store.jsonl_path);
     defer ctx.allocator.free(buf);
-    _ = try content.readAll(buf);
 
     try std.testing.expect(std.mem.indexOf(u8, buf, "\"type\":\"dep\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, buf, "\"kind\":\"blocks\"") != null);
@@ -747,12 +776,8 @@ test "removeDep writes removed state to JSONL" {
     try ctx.store.addDep(id1, "blocks", id2);
     try ctx.store.removeDep(id1, "blocks", id2);
 
-    const content = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    defer content.close();
-    const stat = try content.stat();
-    const buf = try ctx.allocator.alloc(u8, stat.size);
+    const buf = try testReadFileAlloc(ctx.allocator, ctx.store.jsonl_path);
     defer ctx.allocator.free(buf);
-    _ = try content.readAll(buf);
 
     try std.testing.expect(std.mem.indexOf(u8, buf, "\"state\":\"removed\"") != null);
 }
@@ -765,18 +790,14 @@ test "updateIssue appends new line to JSONL" {
     defer ctx.allocator.free(id);
 
     // Get size before update
-    const file_before = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    const stat_before = try file_before.stat();
-    file_before.close();
+    const size_before = try testFileSize(ctx.store.jsonl_path);
 
     try ctx.store.updateIssue(id, "Updated JSONL", null, null, null, null, &.{}, &.{});
 
-    const file_after = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    defer file_after.close();
-    const stat_after = try file_after.stat();
+    const size_after = try testFileSize(ctx.store.jsonl_path);
 
     // File should be larger (new line appended)
-    try std.testing.expect(stat_after.size > stat_before.size);
+    try std.testing.expect(size_after > size_before);
 }
 
 // ─── Store: JSONL Re-import ─────────────────────────────────────────────────
@@ -1047,24 +1068,23 @@ test "same tag shared across issues" {
 
 test "store reopen recovers issues from JSONL" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = testTs();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/tix-test-reopen-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer testDeleteTree(tmp_dir);
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try testMakeDir(tmp_dir);
 
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{});
-    f.close();
+    try testCreateEmptyFile(jsonl_path);
 
     var id_buf: [64]u8 = undefined;
     var id_len: usize = 0;
 
     // Open store, create issue, close
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         const id = try store.createIssue("Persistent", "body", 1, "tester", &.{});
         @memcpy(id_buf[0..id.len], id);
         id_len = id.len;
@@ -1075,17 +1095,17 @@ test "store reopen recovers issues from JSONL" {
     // Delete the DB to force reimport from JSONL
     const db_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.db" });
     defer allocator.free(db_path);
-    std.fs.deleteFileAbsolute(db_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, db_path) catch {};
     const wal_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.db-wal" });
     defer allocator.free(wal_path);
-    std.fs.deleteFileAbsolute(wal_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, wal_path) catch {};
     const shm_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.db-shm" });
     defer allocator.free(shm_path);
-    std.fs.deleteFileAbsolute(shm_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, shm_path) catch {};
 
     // Reopen store - should rebuild from JSONL
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         defer store.deinit();
 
         const saved_id = id_buf[0..id_len];
@@ -1102,22 +1122,21 @@ test "store reopen recovers issues from JSONL" {
 
 test "store reopen recovers updated issue state" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = testTs();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/tix-test-reopen2-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer testDeleteTree(tmp_dir);
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try testMakeDir(tmp_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{});
-    f.close();
+    try testCreateEmptyFile(jsonl_path);
 
     var id_buf: [64]u8 = undefined;
     var id_len: usize = 0;
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         const id = try store.createIssue("Update reopen", "", 2, "", &.{});
         @memcpy(id_buf[0..id.len], id);
         id_len = id.len;
@@ -1129,16 +1148,16 @@ test "store reopen recovers updated issue state" {
     // Delete DB
     const db_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.db" });
     defer allocator.free(db_path);
-    std.fs.deleteFileAbsolute(db_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, db_path) catch {};
     const wal_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.db-wal" });
     defer allocator.free(wal_path);
-    std.fs.deleteFileAbsolute(wal_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, wal_path) catch {};
     const shm_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.db-shm" });
     defer allocator.free(shm_path);
-    std.fs.deleteFileAbsolute(shm_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, shm_path) catch {};
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         defer store.deinit();
 
         var issue = try store.fetchIssue(id_buf[0..id_len]);
@@ -1392,12 +1411,8 @@ test "writeJsonString escapes control characters" {
     defer ctx.allocator.free(id);
 
     // Read JSONL to verify escaping
-    const content = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    defer content.close();
-    const stat = try content.stat();
-    const buf = try ctx.allocator.alloc(u8, stat.size);
+    const buf = try testReadFileAlloc(ctx.allocator, ctx.store.jsonl_path);
     defer ctx.allocator.free(buf);
-    _ = try content.readAll(buf);
 
     // Control chars should be escaped, not raw
     try std.testing.expect(std.mem.indexOf(u8, buf, "\\u") != null);
@@ -1559,83 +1574,75 @@ test "store opens with empty JSONL file" {
 
 test "store handles JSONL with trailing newlines" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = testTs();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/tix-test-trailing-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer testDeleteTree(tmp_dir);
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try testMakeDir(tmp_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.jsonl" });
     defer allocator.free(jsonl_path);
 
     // Write JSONL with extra blank lines
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{ .truncate = true });
-    _ = try f.write("\n\n\n");
-    f.close();
+    try testWriteFile(jsonl_path, "\n\n\n");
 
-    var store = try Store.open(allocator, tmp_dir);
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
     defer store.deinit();
 }
 
 test "store handles JSONL with malformed JSON lines" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = testTs();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/tix-test-malformed-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer testDeleteTree(tmp_dir);
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try testMakeDir(tmp_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.jsonl" });
     defer allocator.free(jsonl_path);
 
     // Write invalid JSON
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{ .truncate = true });
-    _ = try f.write("not json at all\n{broken\n");
-    f.close();
+    try testWriteFile(jsonl_path, "not json at all\n{broken\n");
 
     // Should not crash - importLine catches parse errors
-    var store = try Store.open(allocator, tmp_dir);
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
     defer store.deinit();
 }
 
 test "store handles JSONL with unknown record type" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = testTs();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/tix-test-unknown-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer testDeleteTree(tmp_dir);
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try testMakeDir(tmp_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.jsonl" });
     defer allocator.free(jsonl_path);
 
     // Write valid JSON with unknown type
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{ .truncate = true });
-    _ = try f.write("{\"type\":\"unknown\",\"data\":\"foo\"}\n");
-    f.close();
+    try testWriteFile(jsonl_path, "{\"type\":\"unknown\",\"data\":\"foo\"}\n");
 
-    var store = try Store.open(allocator, tmp_dir);
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
     defer store.deinit();
 }
 
 test "store handles JSONL with missing required fields" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = testTs();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/tix-test-missing-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer testDeleteTree(tmp_dir);
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try testMakeDir(tmp_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "issues.jsonl" });
     defer allocator.free(jsonl_path);
 
     // Issue record missing title
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{ .truncate = true });
-    _ = try f.write("{\"type\":\"issue\",\"id\":\"test-123\",\"status\":\"open\",\"priority\":2,\"created_at\":1000}\n");
-    f.close();
+    try testWriteFile(jsonl_path, "{\"type\":\"issue\",\"id\":\"test-123\",\"status\":\"open\",\"priority\":2,\"created_at\":1000}\n");
 
     // importIssue returns early on missing required fields (orelse return)
-    var store = try Store.open(allocator, tmp_dir);
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
     defer store.deinit();
 
     // The issue should NOT have been imported (missing title)

@@ -21,8 +21,8 @@ pub const Generator = struct {
         return out;
     }
 
-    pub fn nextNow(self: *Generator, allocator: std.mem.Allocator) ![]u8 {
-        const now_ms: u64 = @intCast(std.time.milliTimestamp());
+    pub fn nextNow(self: *Generator, io: std.Io, allocator: std.mem.Allocator) ![]u8 {
+        const now_ms: u64 = @intCast(std.Io.Clock.now(.real, io).toMilliseconds());
         return self.next(allocator, now_ms);
     }
 

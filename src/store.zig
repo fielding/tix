@@ -2,25 +2,25 @@ const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const ids = @import("ids.zig");
 
-fn writeJsonString(writer: anytype, s: []const u8) !void {
-    try writer.writeByte('"');
+fn writeJsonStringList(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(allocator, '"');
     for (s) |c| {
         switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
             else => {
                 if (c < 0x20) {
-                    try writer.print("\\u{x:0>4}", .{c});
+                    try buf.print(allocator, "\\u{x:0>4}", .{c});
                 } else {
-                    try writer.writeByte(c);
+                    try buf.append(allocator, c);
                 }
             },
         }
     }
-    try writer.writeByte('"');
+    try buf.append(allocator, '"');
 }
 
 pub const StoreError = error{
@@ -85,13 +85,14 @@ pub const Dep = struct {
 
 pub const Store = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     db: *sqlite.c.sqlite3,
     store_dir: []const u8,
     jsonl_path: []const u8,
     ulid: ids.Generator,
     prefix: []const u8,
 
-    pub fn open(allocator: std.mem.Allocator, store_dir: []const u8) !Store {
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, store_dir: []const u8) !Store {
         const db_path = try std.fs.path.join(allocator, &.{ store_dir, "issues.db" });
         defer allocator.free(db_path);
         const jsonl_path = try std.fs.path.join(allocator, &.{ store_dir, "issues.jsonl" });
@@ -105,10 +106,11 @@ pub const Store = struct {
 
         var store = Store{
             .allocator = allocator,
+            .io = io,
             .db = db,
             .store_dir = try allocator.dupe(u8, store_dir),
             .jsonl_path = jsonl_path,
-            .ulid = ids.Generator.init(seedFromTime()),
+            .ulid = ids.Generator.init(seedFromTime(io)),
             .prefix = &.{},
         };
         errdefer allocator.free(store.store_dir);
@@ -241,10 +243,10 @@ pub const Store = struct {
     }
 
     fn importIfNeeded(self: *Store) !void {
-        const file = std.fs.openFileAbsolute(self.jsonl_path, .{}) catch return;
-        defer file.close();
-        const stat = try file.stat();
-        const size: i64 = @intCast(stat.size);
+        const file = std.Io.Dir.openFileAbsolute(self.io, self.jsonl_path, .{}) catch return;
+        defer file.close(self.io);
+        const len = try file.length(self.io);
+        const size: i64 = @intCast(len);
 
         const stored_offset = (try self.getMetaInt("jsonl_offset")) orelse 0;
         if (size == stored_offset) return;
@@ -269,19 +271,17 @@ pub const Store = struct {
     }
 
     fn importFromOffset(self: *Store, offset: i64) !void {
-        const file = std.fs.openFileAbsolute(self.jsonl_path, .{}) catch return;
-        defer file.close();
+        const file = std.Io.Dir.openFileAbsolute(self.io, self.jsonl_path, .{}) catch return;
+        defer file.close(self.io);
 
-        const stat = try file.stat();
-        const size = stat.size;
+        const size = try file.length(self.io);
         if (size <= @as(u64, @intCast(offset))) return;
 
         const read_size = size - @as(u64, @intCast(offset));
         const content = try self.allocator.alloc(u8, read_size);
         defer self.allocator.free(content);
 
-        try file.seekTo(@intCast(offset));
-        const bytes_read = try file.readAll(content);
+        const bytes_read = try file.readPositionalAll(self.io, content, @intCast(offset));
         const actual_content = content[0..bytes_read];
 
         var lines = std.mem.splitScalar(u8, actual_content, '\n');
@@ -451,7 +451,7 @@ pub const Store = struct {
     }
 
     pub fn createIssue(self: *Store, title: []const u8, body: []const u8, priority: i32, assignee: []const u8, tag_list: []const []const u8) ![]u8 {
-        const now_ms: i64 = @intCast(std.time.milliTimestamp());
+        const now_ms: i64 = std.Io.Clock.now(.real, self.io).toMilliseconds();
 
         var hash_input: std.ArrayList(u8) = .empty;
         defer hash_input.deinit(self.allocator);
@@ -490,10 +490,10 @@ pub const Store = struct {
         return id;
     }
 
-    fn openOrCreateJsonl(self: *Store) !std.fs.File {
-        return std.fs.openFileAbsolute(self.jsonl_path, .{ .mode = .read_write }) catch |err| {
+    fn openOrCreateJsonl(self: *Store) !std.Io.File {
+        return std.Io.Dir.openFileAbsolute(self.io, self.jsonl_path, .{ .mode = .read_write }) catch |err| {
             if (err == error.FileNotFound) {
-                return std.fs.createFileAbsolute(self.jsonl_path, .{});
+                return std.Io.Dir.createFileAbsolute(self.io, self.jsonl_path, .{ .read = true, .truncate = false });
             }
             return err;
         };
@@ -501,36 +501,35 @@ pub const Store = struct {
 
     fn appendIssueJsonl(self: *Store, id: []const u8, title: []const u8, body: []const u8, status: []const u8, priority: i32, assignee: []const u8, tag_list: []const []const u8, created: i64, updated: i64) !void {
         const file = try self.openOrCreateJsonl();
-        defer file.close();
-        try file.seekFromEnd(0);
+        defer file.close(self.io);
+        const offset = try file.length(self.io);
 
-        var dynamic_buf: std.ArrayList(u8) = .empty;
-        defer dynamic_buf.deinit(self.allocator);
-        const writer = dynamic_buf.writer(self.allocator);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
 
-        try writer.writeAll("{\"type\":\"issue\",\"id\":\"");
-        try writer.writeAll(id);
-        try writer.writeAll("\",\"title\":");
-        try writeJsonString(writer, title);
-        try writer.writeAll(",\"body\":");
-        try writeJsonString(writer, body);
-        try writer.print(",\"status\":\"{s}\",\"priority\":{d},\"assignee\":", .{ status, priority });
-        try writeJsonString(writer, assignee);
-        try writer.print(",\"created_at\":{d},\"updated_at\":{d},\"tags\":[", .{ created, updated });
+        try buf.appendSlice(self.allocator, "{\"type\":\"issue\",\"id\":\"");
+        try buf.appendSlice(self.allocator, id);
+        try buf.appendSlice(self.allocator, "\",\"title\":");
+        try writeJsonStringList(&buf, self.allocator, title);
+        try buf.appendSlice(self.allocator, ",\"body\":");
+        try writeJsonStringList(&buf, self.allocator, body);
+        try buf.print(self.allocator, ",\"status\":\"{s}\",\"priority\":{d},\"assignee\":", .{ status, priority });
+        try writeJsonStringList(&buf, self.allocator, assignee);
+        try buf.print(self.allocator, ",\"created_at\":{d},\"updated_at\":{d},\"tags\":[", .{ created, updated });
         for (tag_list, 0..) |tag, i| {
-            if (i > 0) try writer.writeByte(',');
-            try writeJsonString(writer, tag);
+            if (i > 0) try buf.append(self.allocator, ',');
+            try writeJsonStringList(&buf, self.allocator, tag);
         }
-        try writer.writeAll("]}\n");
+        try buf.appendSlice(self.allocator, "]}\n");
 
-        _ = try file.write(dynamic_buf.items);
+        try file.writePositionalAll(self.io, buf.items, offset);
     }
 
     pub fn updateIssue(self: *Store, id: []const u8, title: ?[]const u8, body: ?[]const u8, status: ?[]const u8, priority: ?i32, assignee: ?[]const u8, add_tags: []const []const u8, rm_tags: []const []const u8) !void {
         var issue = try self.fetchIssue(id);
         defer issue.deinit(self.allocator);
 
-        const now_ms: i64 = @intCast(std.time.milliTimestamp());
+        const now_ms: i64 = std.Io.Clock.now(.real, self.io).toMilliseconds();
         const new_title = title orelse issue.title;
         const new_body = body orelse issue.body;
         const new_status = status orelse issue.status;
@@ -665,8 +664,8 @@ pub const Store = struct {
         const resolved_id = try self.resolveId(issue_id);
         defer self.allocator.free(resolved_id);
 
-        const now_ms: i64 = @intCast(std.time.milliTimestamp());
-        const comment_id = try self.ulid.nextNow(self.allocator);
+        const now_ms: i64 = std.Io.Clock.now(.real, self.io).toMilliseconds();
+        const comment_id = try self.ulid.nextNow(self.io, self.allocator);
         errdefer self.allocator.free(comment_id);
 
         const stmt = try sqlite.prepare(self.db,
@@ -698,24 +697,23 @@ pub const Store = struct {
 
     fn appendCommentJsonl(self: *Store, id: []const u8, issue_id: []const u8, author: []const u8, body: []const u8, created: i64) !void {
         const file = try self.openOrCreateJsonl();
-        defer file.close();
-        try file.seekFromEnd(0);
+        defer file.close(self.io);
+        const offset = try file.length(self.io);
 
-        var dynamic_buf: std.ArrayList(u8) = .empty;
-        defer dynamic_buf.deinit(self.allocator);
-        const writer = dynamic_buf.writer(self.allocator);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
 
-        try writer.writeAll("{\"type\":\"comment\",\"id\":\"");
-        try writer.writeAll(id);
-        try writer.writeAll("\",\"issue_id\":\"");
-        try writer.writeAll(issue_id);
-        try writer.writeAll("\",\"author\":");
-        try writeJsonString(writer, author);
-        try writer.writeAll(",\"body\":");
-        try writeJsonString(writer, body);
-        try writer.print(",\"created_at\":{d}}}\n", .{created});
+        try buf.appendSlice(self.allocator, "{\"type\":\"comment\",\"id\":\"");
+        try buf.appendSlice(self.allocator, id);
+        try buf.appendSlice(self.allocator, "\",\"issue_id\":\"");
+        try buf.appendSlice(self.allocator, issue_id);
+        try buf.appendSlice(self.allocator, "\",\"author\":");
+        try writeJsonStringList(&buf, self.allocator, author);
+        try buf.appendSlice(self.allocator, ",\"body\":");
+        try writeJsonStringList(&buf, self.allocator, body);
+        try buf.print(self.allocator, ",\"created_at\":{d}}}\n", .{created});
 
-        _ = try file.write(dynamic_buf.items);
+        try file.writePositionalAll(self.io, buf.items, offset);
     }
 
     pub fn addDep(self: *Store, src_id: []const u8, kind: []const u8, dst_id: []const u8) !void {
@@ -762,19 +760,20 @@ pub const Store = struct {
 
     fn appendDepJsonl(self: *Store, src_id: []const u8, dst_id: []const u8, kind: []const u8, state: []const u8) !void {
         const file = try self.openOrCreateJsonl();
-        defer file.close();
-        try file.seekFromEnd(0);
+        defer file.close(self.io);
+        const offset = try file.length(self.io);
 
         var buf: [512]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const writer = fbs.writer();
+        var w = std.Io.Writer.fixed(&buf);
+        try w.print("{{\"type\":\"dep\",\"src_id\":\"{s}\",\"dst_id\":\"{s}\",\"kind\":\"{s}\",\"state\":\"{s}\"}}\n", .{ src_id, dst_id, kind, state });
 
-        try writer.print("{{\"type\":\"dep\",\"src_id\":\"{s}\",\"dst_id\":\"{s}\",\"kind\":\"{s}\",\"state\":\"{s}\"}}\n", .{ src_id, dst_id, kind, state });
-
-        _ = try file.write(fbs.getWritten());
+        try file.writePositionalAll(self.io, w.buffered(), offset);
     }
 };
 
-fn seedFromTime() u64 {
-    return @as(u64, @intCast(std.time.milliTimestamp())) ^ @as(u64, @intCast(std.time.nanoTimestamp() & 0xFFFFFFFF));
+fn seedFromTime(io: std.Io) u64 {
+    const ts = std.Io.Clock.now(.real, io);
+    const ms: i64 = ts.toMilliseconds();
+    const ns: i96 = ts.toNanoseconds();
+    return @as(u64, @bitCast(ms)) ^ @as(u64, @intCast(@as(u32, @truncate(@as(u96, @bitCast(ns))))));
 }
