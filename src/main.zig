@@ -85,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "search")) {
         cmdSearch(allocator, stdout, &store, cmd_args) catch |err| dieOnError(err);
     } else {
-        die("unknown command: {s}", .{cmd});
+        die("unknown command: {s}\nrun 'tix help' for usage", .{cmd});
     }
 }
 
@@ -172,7 +172,7 @@ fn cmdAdd(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, a
         } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--priority")) {
             i += 1;
             if (i >= args.len) die("-p requires a value", .{});
-            priority = std.fmt.parseInt(i32, args[i], 10) catch die("invalid priority", .{});
+            priority = parsePriority(args[i]);
             i += 1;
         } else if (std.mem.eql(u8, arg, "-a") or std.mem.eql(u8, arg, "--assignee")) {
             i += 1;
@@ -295,10 +295,9 @@ fn cmdList(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, 
                 tix.sqlite.columnText(stmt, 1),
             });
             try writeJsonString(stdout, tix.sqlite.columnText(stmt, 2));
-            try stdout.print(",\"priority\":{d},\"assignee\":\"{s}\"}}", .{
-                tix.sqlite.columnInt(stmt, 3),
-                tix.sqlite.columnText(stmt, 4),
-            });
+            try stdout.print(",\"priority\":{d},\"assignee\":", .{tix.sqlite.columnInt(stmt, 3)});
+            try writeJsonString(stdout, tix.sqlite.columnText(stmt, 4));
+            try stdout.writeByte('}');
         }
         try stdout.writeAll("]\n");
     } else {
@@ -315,7 +314,8 @@ fn cmdList(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, 
             var asn_buf: [12]u8 = undefined;
             const asn_display = truncate(asn, &asn_buf, 12);
 
-            try stdout.print("{s:<16} {s:<11} {: <3} {s:<12} {s}\n", .{ shortId(id), st, pri, asn_display, title_display });
+            var pri_buf: [12]u8 = undefined;
+            try stdout.print("{s:<16} {s:<11} {s:<3} {s:<12} {s}\n", .{ shortId(id), st, fmtPriority(&pri_buf, pri), asn_display, title_display });
         }
     }
 }
@@ -411,12 +411,13 @@ fn cmdEdit(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, 
         } else if (std.mem.eql(u8, arg, "--status")) {
             i += 1;
             if (i >= args.len) die("--status requires a value", .{});
+            if (!isValidStatus(args[i])) die("invalid status: {s}\nvalid statuses: open, in_progress, closed", .{args[i]});
             status = args[i];
             i += 1;
         } else if (std.mem.eql(u8, arg, "--priority")) {
             i += 1;
             if (i >= args.len) die("--priority requires a value", .{});
-            priority = std.fmt.parseInt(i32, args[i], 10) catch die("invalid priority", .{});
+            priority = parsePriority(args[i]);
             i += 1;
         } else if (std.mem.eql(u8, arg, "--assignee")) {
             i += 1;
@@ -457,6 +458,7 @@ fn cmdStatus(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store
 
     const id_input = args[0];
     const status = args[1];
+    if (!isValidStatus(status)) die("invalid status: {s}\nvalid statuses: open, in_progress, closed", .{status});
 
     try store.updateIssue(id_input, null, null, status, null, null, &.{}, &.{});
 
@@ -603,10 +605,9 @@ fn cmdReady(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store,
                 tix.sqlite.columnText(stmt, 1),
             });
             try writeJsonString(stdout, tix.sqlite.columnText(stmt, 2));
-            try stdout.print(",\"priority\":{d},\"assignee\":\"{s}\"}}", .{
-                tix.sqlite.columnInt(stmt, 3),
-                tix.sqlite.columnText(stmt, 4),
-            });
+            try stdout.print(",\"priority\":{d},\"assignee\":", .{tix.sqlite.columnInt(stmt, 3)});
+            try writeJsonString(stdout, tix.sqlite.columnText(stmt, 4));
+            try stdout.writeByte('}');
         }
         try stdout.writeAll("]\n");
     } else {
@@ -622,7 +623,8 @@ fn cmdReady(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store,
             var asn_buf: [12]u8 = undefined;
             const asn_display = truncate(asn, &asn_buf, 12);
 
-            try stdout.print("{s:<16} {: <3} {s:<12} {s}\n", .{ shortId(id), pri, asn_display, title_display });
+            var pri_buf: [12]u8 = undefined;
+            try stdout.print("{s:<16} {s:<3} {s:<12} {s}\n", .{ shortId(id), fmtPriority(&pri_buf, pri), asn_display, title_display });
         }
     }
 }
@@ -665,10 +667,9 @@ fn cmdSearch(_: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, args: 
                 tix.sqlite.columnText(stmt, 1),
             });
             try writeJsonString(stdout, tix.sqlite.columnText(stmt, 2));
-            try stdout.print(",\"priority\":{d},\"assignee\":\"{s}\"}}", .{
-                tix.sqlite.columnInt(stmt, 3),
-                tix.sqlite.columnText(stmt, 4),
-            });
+            try stdout.print(",\"priority\":{d},\"assignee\":", .{tix.sqlite.columnInt(stmt, 3)});
+            try writeJsonString(stdout, tix.sqlite.columnText(stmt, 4));
+            try stdout.writeByte('}');
         }
         try stdout.writeAll("]\n");
     } else {
@@ -682,7 +683,8 @@ fn cmdSearch(_: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, args: 
             var title_buf: [40]u8 = undefined;
             const title_display = truncate(title_val, &title_buf, 40);
 
-            try stdout.print("{s:<16} {s:<11} {: <3} {s}\n", .{ shortId(id), st, pri, title_display });
+            var pri_buf: [12]u8 = undefined;
+            try stdout.print("{s:<16} {s:<11} {s:<3} {s}\n", .{ shortId(id), st, fmtPriority(&pri_buf, pri), title_display });
         }
     }
 }
@@ -692,11 +694,9 @@ fn printIssueJson(stdout: *std.Io.Writer, issue: *const tix.Issue) !void {
     try writeJsonString(stdout, issue.title);
     try stdout.writeAll(",\"body\":");
     try writeJsonString(stdout, issue.body);
-    try stdout.print(",\"status\":\"{s}\",\"priority\":{d},\"assignee\":\"{s}\",\"tags\":[", .{
-        issue.status,
-        issue.priority,
-        issue.assignee,
-    });
+    try stdout.print(",\"status\":\"{s}\",\"priority\":{d},\"assignee\":", .{ issue.status, issue.priority });
+    try writeJsonString(stdout, issue.assignee);
+    try stdout.writeAll(",\"tags\":[");
     for (issue.tags, 0..) |t, i| {
         if (i > 0) try stdout.writeByte(',');
         try writeJsonString(stdout, t);
@@ -709,11 +709,9 @@ fn printIssueJsonWithComments(_: std.mem.Allocator, stdout: *std.Io.Writer, stor
     try writeJsonString(stdout, issue.title);
     try stdout.writeAll(",\"body\":");
     try writeJsonString(stdout, issue.body);
-    try stdout.print(",\"status\":\"{s}\",\"priority\":{d},\"assignee\":\"{s}\",\"tags\":[", .{
-        issue.status,
-        issue.priority,
-        issue.assignee,
-    });
+    try stdout.print(",\"status\":\"{s}\",\"priority\":{d},\"assignee\":", .{ issue.status, issue.priority });
+    try writeJsonString(stdout, issue.assignee);
+    try stdout.writeAll(",\"tags\":[");
     for (issue.tags, 0..) |t, i| {
         if (i > 0) try stdout.writeByte(',');
         try writeJsonString(stdout, t);
@@ -775,13 +773,31 @@ fn fileExists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
+// Zig 0.16 std.fmt forces a '+' sign on signed integers formatted with a
+// width, so render the number first and pad it as a string.
+fn fmtPriority(buf: []u8, pri: i32) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}", .{pri}) catch "?";
+}
+
+fn isValidStatus(s: []const u8) bool {
+    return std.mem.eql(u8, s, "open") or std.mem.eql(u8, s, "in_progress") or std.mem.eql(u8, s, "closed");
+}
+
+fn parsePriority(arg: []const u8) i32 {
+    const p = std.fmt.parseInt(i32, arg, 10) catch die("invalid priority: {s} (use 1-5, 1 = highest)", .{arg});
+    if (p < 1 or p > 5) die("invalid priority: {s} (use 1-5, 1 = highest)", .{arg});
+    return p;
+}
+
 fn shortId(id: []const u8) []const u8 {
     return if (id.len > 16) id[0..16] else id;
 }
 
 fn truncate(s: []const u8, buf: []u8, max: usize) []const u8 {
     if (s.len <= max) return s;
-    const copy_len = max -| 3;
+    var copy_len = max -| 3;
+    // back off to a codepoint boundary so we never emit a torn UTF-8 sequence
+    while (copy_len > 0 and (s[copy_len] & 0xC0) == 0x80) copy_len -= 1;
     @memcpy(buf[0..copy_len], s[0..copy_len]);
     buf[copy_len] = '.';
     buf[copy_len + 1] = '.';

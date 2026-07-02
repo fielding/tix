@@ -13,6 +13,8 @@ A lightweight issue tracker for multi-agent orchestration systems. Built in Zig 
 
 ## Installation
 
+Requires Zig 0.16 (0.15.x fails to link libc on macOS 26).
+
 ```bash
 cd ~/src/hack/tix
 zig build -Doptimize=ReleaseFast
@@ -179,7 +181,8 @@ src/
 ## Testing
 
 ```bash
-zig build test              # run all tests
+zig build test              # run all tests (store library)
+./scripts/cli-smoke.sh      # end-to-end CLI smoke test (build first)
 ./scripts/coverage.sh       # API-level coverage report
 ```
 
